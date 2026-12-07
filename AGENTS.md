@@ -39,8 +39,10 @@ insecure = false
 
 [exporter]
 port = 8085
-discovery_ttl = 3600
-max_workers = 50
+discovery_ttl = 86400
+discovery_workers = 4
+max_workers = 20
+cache_file = discovery_cache.json
 ```
 
 Multiple config variants exist for different environments (e.g., `config.ini.ets`, `config.ini.ul`).
@@ -59,6 +61,9 @@ python enteliweb-exporter.py config.ini --log-level DEBUG
 
 # Fetch controller programs (one-shot, exits after saving)
 python enteliweb-exporter.py config.ini --get-programs //site/10000
+
+# Generate a Prometheus scrape config listing all controllers as targets (one-shot)
+python enteliweb-exporter.py config.ini --get-targets prometheus.yml
 ```
 
 ## CI/CD
@@ -82,13 +87,13 @@ python enteliweb-exporter.py config.ini --get-programs //site/10000
 - **No test suite:** Tests would need to be written from scratch if desired
 - **Config files:** Environment-specific configs use suffix naming (e.g., `config.ini.ets` for ETS environment)
 - **Programs output:** `--get-programs` saves controller programs to `controller_programs/` directory
-- **Discovery caching:** Points are cached per controller with randomized TTL (±50% of configured `discovery_ttl`)
+- **Discovery caching:** Points are cached per controller with randomized TTL (±25% of configured `discovery_ttl`, default 86400 = 24h ± 6h), persisted to `cache_file` every minute and on SIGTERM/SIGINT, reloaded at startup
 - **Thread safety:** Uses `threading.RLock` to protect shared state during concurrent scrapes
 
 ## Important Notes
 
-- The exporter **requires** `?controller=` parameter on `/metrics` — returns 400 without it
-- Discovery is serialized to avoid duplicate API calls for the same controller
+- `/metrics` with `?controller=` scrapes that controller; **without** the parameter it returns the exporter's self-metrics (scrape/discovery queue-depth gauges)
+- Discoveries run in a dedicated thread pool (`discovery_workers`, default 4) separate from the HTTP scrape pool; concurrent scrapes of the same controller share one in-flight discovery
 - Session expiry (401) is handled automatically with re-login
 - `BoundedThreadPoolHTTPServer` prevents thread exhaustion under high concurrency
 - CSRF tokens are refreshed on each login and as needed during operations

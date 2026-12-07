@@ -16,3 +16,8 @@ scrape_configs:
         replacement: 'localhost:8085'
       - source_labels: [__param_controller]
         target_label: instance
+  - job_name: 'enteliweb-exporter'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets:
+          - 'localhost:8085'

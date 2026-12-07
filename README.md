@@ -29,7 +29,10 @@ insecure = false
 
 [exporter]
 port = 8085
-discovery_ttl = 3600
+discovery_ttl = 86400
+discovery_workers = 4
+max_workers = 20
+cache_file = discovery_cache.json
 ```
 
 | Section | Key | Description |
@@ -39,7 +42,10 @@ discovery_ttl = 3600
 | | `password` | Enteliweb password |
 | | `insecure` | Set to `true` to skip TLS certificate verification |
 | `[exporter]` | `port` | Port the metrics HTTP server listens on |
-| | `discovery_ttl` | How long (seconds) to cache the discovered points per controller (default `3600`) |
+| | `discovery_ttl` | Base interval (seconds) between point discoveries per controller; actual TTL is randomised ±25% (default `86400`, i.e. 24h ± 6h) |
+| | `discovery_workers` | Size of the dedicated discovery thread pool (default `4`) |
+| | `max_workers` | Size of the HTTP scrape thread pool (default `20`) |
+| | `cache_file` | File where discovered points are persisted, loaded at startup (default `discovery_cache.json`) |
 
 ## Running
 
@@ -68,17 +74,57 @@ enteliweb_value{bacnet_id="<ref>", label="<name>"} <value>
 - **`bacnet_id`** — the full BACnet object reference (e.g. `//site/10000.AI001`)
 - **`label`** — the human-readable name from Enteliweb
 
-The exporter expects a `?controller=` query parameter on `/metrics`. Without it, it returns a 400 error.
+The exporter expects a `?controller=` query parameter on `/metrics`:
 
 ```bash
 curl 'http://localhost:8085/metrics?controller=//site/10000'
+```
+
+### Self metrics
+
+Requesting `/metrics` without the `?controller=` parameter returns the exporter's own gauges, useful for monitoring load and queue pressure:
+
+| Metric | Meaning |
+|--------|---------|
+| `enteliweb_uptime_seconds` | Time since the exporter started |
+| `enteliweb_relogins_total` | Logins after the initial one (session expiries) |
+| `enteliweb_session_age_seconds` | Time since the last successful login |
+| `enteliweb_scrapes_total{result}` | Controller scrapes by outcome (`success`, `discovery_pending`, `offline`, `error`) |
+| `enteliweb_scrape_rejected_total` | Connections refused because the scrape queue was full |
+| `enteliweb_scrape_queue_depth` | Scrape requests waiting for a worker |
+| `enteliweb_scrape_queue_max` | Maximum queued requests before the exporter answers 503 |
+| `enteliweb_scrape_workers_active` | Workers currently handling a scrape |
+| `enteliweb_discovery_total` | Completed point discoveries |
+| `enteliweb_discovery_duration_seconds` | Histogram of discovery durations (1s–300s buckets) |
+| `enteliweb_discovery_failures_total` | Discoveries that raised an exception |
+| `enteliweb_discovery_wait_timeouts_total` | Scrapes deferred because a discovery was still running after 60s |
+| `enteliweb_discovery_queue_depth` | Controllers with an in-flight discovery |
+| `enteliweb_discovery_pool_queued` | Discoveries waiting in the discovery pool |
+| `enteliweb_cached_controllers` | Controllers with a cached point list |
+| `enteliweb_points_cached_total` | Total cached points across all controllers |
+| `enteliweb_cache_oldest_age_seconds` | Age of the oldest cached discovery |
+| `enteliweb_cache_save_errors_total` | Failed cache file saves |
+| `enteliweb_cache_last_save_age_seconds` | Time since the last successful cache save |
+| `enteliweb_open_files` | Open file descriptors in the exporter process |
+
+Add a small second scrape job to collect them (no relabeling needed):
+
+```yaml
+  - job_name: 'enteliweb-exporter'
+    metrics_path: '/metrics'
+    static_configs:
+      - targets: ['localhost:8085']
 ```
 
 A `/health` endpoint returns `200 OK` and can be used for liveness checks.
 
 ## Point Discovery
 
-On first access to a controller, the exporter queries Enteliweb to discover all BACnet points (AI, AO, AV, BI, BO, CO). The discovered list is cached for `discovery_ttl` seconds, after which it is refreshed on the next scrape. Discovery is serialised so that concurrent scrapes of the same controller do not trigger duplicate API calls.
+On first access to a controller, the exporter queries Enteliweb to discover all BACnet points (AI, AO, AV, BI, BO, CO). The discovered list is cached for `discovery_ttl` seconds ± 25% (randomised per controller), after which it is refreshed on the next scrape.
+
+Discoveries run in a dedicated thread pool of `discovery_workers` threads, separate from the HTTP scrape pool, so slow discoveries do not starve value fetches. Concurrent scrapes of the same controller share one in-flight discovery instead of triggering duplicate API calls.
+
+The cache is persisted to `cache_file` every minute, on shutdown (SIGTERM/SIGINT), and reloaded on startup, so restarting the exporter does not trigger a wave of discoveries against the Enteliweb server.
 
 ## Prometheus Configuration
 
@@ -125,6 +171,20 @@ python enteliweb-exporter.py config.ini --get-programs //site/10000
 ```
 
 This resolves the device, finds all `PG` objects, and writes each program to a text file. The exporter exits after saving.
+
+## Generating the Prometheus Target List
+
+The exporter can list every controller on the server (`//*/*.DEV*`) and generate a complete Prometheus scrape config with one target per controller:
+
+```bash
+# Write to a file
+python enteliweb-exporter.py config.ini --get-targets prometheus.yml
+
+# Or print to stdout
+python enteliweb-exporter.py config.ini --get-targets
+```
+
+The generated config uses the exporter port from `config.ini` for the `__address__` relabel rule. Run this whenever controllers are added or removed to refresh the target list.
 
 ## Architecture
 
