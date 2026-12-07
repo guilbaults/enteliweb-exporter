@@ -362,7 +362,23 @@ class EnteliwebExporter:
                     del self._discovery_futures[controller_ref]
             raise
 
+    # Points per getvalue call.  One dead BACnet device then stalls at most
+    # one chunk's timeout instead of the whole controller's fetch — the 2,300-
+    # point controllers otherwise exceed every timeout on the path.
+    GETVALUE_CHUNK = 250
+
     def _fetch_values(self, refs):
+        values = {}
+        for i in range(0, len(refs), self.GETVALUE_CHUNK):
+            chunk = refs[i:i + self.GETVALUE_CHUNK]
+            try:
+                values.update(self._fetch_values_chunk(chunk))
+            except requests.exceptions.RequestException as e:
+                logging.error("getvalue chunk of %d points failed: %s", len(chunk), e)
+                values.update((ref, None) for ref in chunk)
+        return [(ref, values[ref]) for ref in refs]
+
+    def _fetch_values_chunk(self, refs):
         refs_str = '.Present_Value,'.join(refs) + '.Present_Value'
         data = {
             "input": refs_str,
@@ -739,7 +755,7 @@ class BoundedThreadPoolHTTPServer(socketserver.TCPServer):
         # controller scrapes — they must stay readable while the scrape
         # queue is saturated.
         self.control_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='control')
-        self.max_pending = max_pending if max_pending is not None else max_workers * 4
+        self.max_pending = max_pending if max_pending is not None else max_workers * 8
         self._pending = 0
         self._active = 0
         self._pending_lock = threading.Lock()
@@ -891,8 +907,8 @@ if __name__ == '__main__':
     else:
         verify = True
 
-    # Worst-case open files: pending queue (4x workers) + workers + upstream
-    # connection pool — ~300 at max_workers=50, above macOS' 256 default.
+    # Worst-case open files: pending queue (8x workers) + workers + upstream
+    # connection pool — ~505 at max_workers=50, above macOS' 256 default.
     # Without headroom, a full queue turns into EMFILE and even the
     # self-metrics endpoint stops answering.
     try:

@@ -122,6 +122,8 @@ A `/health` endpoint returns `200 OK` and can be used for liveness checks.
 
 On first access to a controller, the exporter queries Enteliweb to discover all BACnet points (AI, AO, AV, BI, BO, CO). The discovered list is cached for `discovery_ttl` seconds ± 25% (randomised per controller), after which it is refreshed on the next scrape.
 
+Value fetches are split into chunks of 250 points per Enteliweb `getvalue` call. If a single chunk times out (e.g. a dead BACnet device behind the controller), only that chunk's points come back as errors instead of the whole controller's scrape failing — large controllers with thousands of points otherwise exceed every timeout on the path.
+
 Discoveries run in a dedicated thread pool of `discovery_workers` threads, separate from the HTTP scrape pool, so slow discoveries do not starve value fetches. Concurrent scrapes of the same controller share one in-flight discovery instead of triggering duplicate API calls.
 
 The cache is persisted to `cache_file` every minute, on shutdown (SIGTERM/SIGINT), and reloaded on startup, so restarting the exporter does not trigger a wave of discoveries against the Enteliweb server.
